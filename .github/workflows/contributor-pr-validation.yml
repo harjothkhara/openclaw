@@ -1,0 +1,69 @@
+name: Contributor PR validation
+on:
+  push:
+    branches: [codex/contributor-pr-validation]
+permissions:
+  contents: read
+jobs:
+  validate:
+    name: PR ${{ matrix.pr }} exact-head validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: 197919
+            sha: 7997b57fbb2effa6fce4cc0236beea4414cfb6c3
+          - pr: 197440
+            sha: b10494137c2fc0ec2e4ccb18024e7a00396bcd56
+    env:
+      OPENCLAW_CHECK_CHANGED_REMOTE_CHILD: '1'
+      OPENCLAW_CHANGED_LANES_RAW_SYNC: '1'
+      OPENCLAW_VITEST_MAX_WORKERS: '2'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact target
+        env:
+          EXPECTED_SHA: ${{ matrix.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - uses: ./.github/actions/setup-node-env
+        with:
+          node-version: '24.16.0'
+          semantic-checks: 'true'
+          cache-mode: 'off'
+      - name: Full build
+        run: pnpm build
+      - name: Changed-surface checks
+        if: ${{ !cancelled() }}
+        run: pnpm check:changed --base c75c178f5a471f3a3501b94565cbde56c25e3787
+      - name: OAuth core and sibling tests
+        if: ${{ !cancelled() && matrix.pr == 197919 }}
+        run: >-
+          node scripts/run-vitest.mjs
+          src/agents/codex-mcp-config.test.ts
+          src/agents/mcp-auth-profile.test.ts
+          src/agents/cli-runner/bundle-mcp-codex.user-config.test.ts
+          --maxWorkers=2
+      - name: OAuth App and native policy tests
+        if: ${{ !cancelled() && matrix.pr == 197919 }}
+        run: >-
+          node scripts/run-vitest.mjs
+          extensions/codex/src/app-server/mcp-app-session-preparation.test.ts
+          extensions/codex/src/app-server/mcp-app-session-preparation.lifecycle.test.ts
+          extensions/codex/src/app-server/run-attempt.bundle-mcp-policy.native.test.ts
+          extensions/codex/src/app-server/native-mcp-app.test.ts
+          extensions/codex/src/app-server/native-mcp-app.authority.test.ts
+          --maxWorkers=2
+      - name: Trajectory and real native output tests
+        if: ${{ !cancelled() && matrix.pr == 197440 }}
+        run: >-
+          node scripts/run-vitest.mjs
+          extensions/codex/src/app-server/trajectory.test.ts
+          extensions/codex/src/app-server/event-projector.output-fidelity.test.ts
+          extensions/codex/src/app-server/event-projector.output-fidelity.native.test.ts
+          --maxWorkers=2
