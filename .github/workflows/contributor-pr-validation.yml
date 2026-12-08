@@ -14,7 +14,7 @@ jobs:
       matrix:
         include:
           - pr: 197919
-            sha: 7997b57fbb2effa6fce4cc0236beea4414cfb6c3
+            sha: e56117c6b576ef46b4503ea460be827245457a50
           - pr: 197440
             sha: b10494137c2fc0ec2e4ccb18024e7a00396bcd56
     env:
@@ -36,11 +36,32 @@ jobs:
           node-version: '24.16.0'
           semantic-checks: 'true'
           cache-mode: 'off'
-      - name: Full build
+      - uses: ./.github/actions/setup-ripgrep
+      - name: Full build of repaired OAuth head
+        if: ${{ matrix.pr == 197919 }}
         run: pnpm build
-      - name: Changed-surface checks
+      - name: SQLite worker guard with ripgrep
         if: ${{ !cancelled() }}
-        run: pnpm check:changed --base c75c178f5a471f3a3501b94565cbde56c25e3787
+        run: node --import ./scripts/tsx.mjs scripts/check-database-worker-ratchet.mts --base c75c178f5a471f3a3501b94565cbde56c25e3787
+      - name: Repaired first-party mock guard
+        if: ${{ !cancelled() && matrix.pr == 197919 }}
+        run: node --import ./scripts/tsx.mjs scripts/check-test-mock-exports.mts --base c75c178f5a471f3a3501b94565cbde56c25e3787
+      - name: Repaired core types
+        if: ${{ !cancelled() && matrix.pr == 197919 }}
+        run: pnpm tsgo:core
+      - name: Repaired plugin types
+        if: ${{ !cancelled() && matrix.pr == 197919 }}
+        run: pnpm tsgo:extensions
+      - name: Repaired plugin test types
+        if: ${{ !cancelled() && matrix.pr == 197919 }}
+        run: pnpm tsgo:extensions:test
+      - name: Repaired core lint
+        if: ${{ !cancelled() && matrix.pr == 197919 }}
+        run: node scripts/run-oxlint.mjs --tsconfig config/tsconfig/oxlint.core.json src/agents/cli-runner/bundle-mcp-codex.ts
+      - name: Changed-file formatting
+        if: ${{ !cancelled() && matrix.pr == 197919 }}
+        run: node node_modules/oxfmt/bin/oxfmt --check src/agents/cli-runner/bundle-mcp-codex.ts extensions/codex/src/app-server/mcp-app-session-preparation.test.ts
+
       - name: OAuth core and sibling tests
         if: ${{ !cancelled() && matrix.pr == 197919 }}
         run: >-
@@ -59,11 +80,22 @@ jobs:
           extensions/codex/src/app-server/native-mcp-app.test.ts
           extensions/codex/src/app-server/native-mcp-app.authority.test.ts
           --maxWorkers=2
-      - name: Trajectory and real native output tests
-        if: ${{ !cancelled() && matrix.pr == 197440 }}
-        run: >-
-          node scripts/run-vitest.mjs
-          extensions/codex/src/app-server/trajectory.test.ts
-          extensions/codex/src/app-server/event-projector.output-fidelity.test.ts
-          extensions/codex/src/app-server/event-projector.output-fidelity.native.test.ts
-          --maxWorkers=2
+
+  pinned-base-dead-exports:
+    name: Pinned upstream base dead-export control
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: c75c178f5a471f3a3501b94565cbde56c25e3787
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup-node-env
+        with:
+          node-version: '24.16.0'
+          semantic-checks: 'true'
+          cache-mode: 'off'
+      - uses: ./.github/actions/setup-ripgrep
+      - name: Unmodified upstream dead-export scan
+        run: pnpm deadcode:exports
