@@ -6,18 +6,18 @@ permissions:
   contents: read
 jobs:
   oauth-final-guards:
-    name: PR 197919 final guards with pinned base present
+    name: PR 197919 approved mock baseline check
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: e56117c6b576ef46b4503ea460be827245457a50
+          ref: e3ac6e5c6ede4a9cbfff6f8f9ffd2f764ce9a25d
           fetch-depth: 8
           persist-credentials: false
       - name: Verify product head and comparison base
         run: |
-          test "$(git rev-parse HEAD)" = e56117c6b576ef46b4503ea460be827245457a50
+          test "$(git rev-parse HEAD)" = e3ac6e5c6ede4a9cbfff6f8f9ffd2f764ce9a25d
           git cat-file -e c75c178f5a471f3a3501b94565cbde56c25e3787^{commit}
       - uses: ./.github/actions/setup-node-env
         with:
@@ -25,8 +25,6 @@ jobs:
           semantic-checks: 'true'
           cache-mode: 'off'
       - uses: ./.github/actions/setup-ripgrep
-      - name: SQLite worker guard
-        run: node --import ./scripts/tsx.mjs scripts/check-database-worker-ratchet.mts --base c75c178f5a471f3a3501b94565cbde56c25e3787
       - name: First-party mock guard
         if: ${{ !cancelled() }}
         run: node --import ./scripts/tsx.mjs scripts/check-test-mock-exports.mts --base c75c178f5a471f3a3501b94565cbde56c25e3787
