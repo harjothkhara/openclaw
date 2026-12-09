@@ -15,7 +15,7 @@ concurrency:
 jobs:
   runner-canary:
     if: github.repository == 'harjothkhara/openclaw'
-    runs-on: xcode-27
+    runs-on: macos-26-intel
     timeout-minutes: 10
     steps:
       - name: Check out the exact proof revision
@@ -54,7 +54,7 @@ jobs:
   native-regression:
     needs: runner-canary
     if: github.repository == 'harjothkhara/openclaw'
-    runs-on: xcode-27
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - name: Check out the exact upstream baseline
