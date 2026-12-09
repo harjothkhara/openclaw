@@ -13,6 +13,68 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  node-consumers:
+    if: github.repository == 'harjothkhara/openclaw'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OPENCLAW_VITEST_MAX_WORKERS: "2"
+    steps:
+      - name: Check out the exact upstream baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: openclaw/openclaw
+          ref: 938828c865e692592bf8c4fb68c3845dec6b3c05
+          persist-credentials: false
+
+      - name: Check out the exact proof packet
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: proof-tools
+          sparse-checkout: .github/proof/dashboard-signin-216163
+          persist-credentials: false
+
+      - name: Verify baseline and regression packet
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir proof-logs
+          test "$(git rev-parse HEAD)" = 938828c865e692592bf8c4fb68c3845dec6b3c05
+          test "$(git -C proof-tools rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse HEAD | tee proof-logs/baseline-sha.txt
+          git -C proof-tools rev-parse HEAD | tee proof-logs/proof-sha.txt
+          packet=proof-tools/.github/proof/dashboard-signin-216163/green.patch
+          echo "cacd37839d67be627efacf56e16f4cda0024e5f6ed8cd36e69536bf9d01e6a8f  $packet" | shasum -a 256 -c
+          git apply --check "$packet"
+          git apply "$packet"
+          git diff --stat | tee proof-logs/applied-patch.txt
+
+      - name: Set up the canonical Linux Node test environment
+        uses: ./.github/actions/setup-node-env
+        with:
+          node-version: "24.22.1"
+          semantic-checks: "true"
+          cache-mode: off
+          install-bun: "false"
+
+      - name: Check workflow and native launcher consumers
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${BASH_VERSINFO[0]}" -ge 5
+          node scripts/run-vitest.mjs run test/scripts/ci-workflow*.test.ts test/scripts/ci-swift-cache-lifetime.test.ts test/scripts/macos-native-test-launch.test.ts \
+            2>&1 | tee proof-logs/node-consumers.log
+
+      - name: Return Node consumer proof
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dashboard-signin-216163-node-${{ github.run_id }}-${{ github.run_attempt }}
+          path: proof-logs/
+          if-no-files-found: error
+          retention-days: 7
+
   runner-canary:
     if: github.repository == 'harjothkhara/openclaw'
     runs-on: macos-26-intel
@@ -107,18 +169,11 @@ jobs:
         run: |
           set -euo pipefail
           pnpm install --frozen-lockfile --prefer-offline --optional \
-            --filter '@openclaw/mermaid-renderer...' --filter '@openclaw/gateway-protocol...' \
-            --filter 'openclaw...' --filter 'openclaw-control-ui...' \
+            --filter '@openclaw/mermaid-renderer...' --filter '@openclaw/gateway-protocol...' --filter 'openclaw...' \
             --config.ignore-scripts=false --config.engine-strict=false \
             --config.enable-pre-post-scripts=true --config.side-effects-cache=true \
             2>&1 | tee proof-logs/install.log
           node scripts/prepare-apple-mermaid.mjs 2>&1 | tee proof-logs/apple-assets.log
-
-      - name: Check workflow and native launcher consumers
-        shell: bash
-        run: |
-          set -euo pipefail
-          node scripts/run-vitest.mjs run test/scripts/ci-workflow*.test.ts test/scripts/ci-swift-cache-lifetime.test.ts test/scripts/macos-native-test-launch.test.ts
 
       - name: Build the native regression bundle
         shell: bash
