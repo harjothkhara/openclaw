@@ -1,5 +1,5 @@
 name: Dashboard sign-in macOS proof
-run-name: Dashboard 216163 runner canary / ${{ github.sha }}
+run-name: Dashboard 216163 native red / ${{ github.sha }}
 
 on:
   push:
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   runner-canary:
     if: github.repository == 'harjothkhara/openclaw'
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 10
     steps:
       - name: Check out the exact proof revision
@@ -48,5 +48,94 @@ jobs:
         with:
           name: dashboard-signin-216163-${{ github.run_id }}-${{ github.run_attempt }}
           path: proof-logs/
+          if-no-files-found: error
+          retention-days: 7
+
+  native-regression:
+    needs: runner-canary
+    if: github.repository == 'harjothkhara/openclaw'
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - name: Check out the exact upstream baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: openclaw/openclaw
+          ref: 938828c865e692592bf8c4fb68c3845dec6b3c05
+          persist-credentials: false
+
+      - name: Check out the exact proof packet
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: proof-tools
+          sparse-checkout: .github/proof/dashboard-signin-216163
+          persist-credentials: false
+
+      - name: Verify baseline and regression packet
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir proof-logs
+          test "$(git rev-parse HEAD)" = 938828c865e692592bf8c4fb68c3845dec6b3c05
+          test "$(git -C proof-tools rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse HEAD | tee proof-logs/baseline-sha.txt
+          git -C proof-tools rev-parse HEAD | tee proof-logs/proof-sha.txt
+          packet=proof-tools/.github/proof/dashboard-signin-216163/red.patch
+          echo "bc0098edc2e5a81b3e4c2ac25469f6336f4edebcae92f502062c94a87563311d  $packet" | shasum -a 256 -c
+          git apply --check "$packet"
+          git apply "$packet"
+          git diff --stat | tee proof-logs/applied-patch.txt
+
+      - name: Select repository-supported Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/lib/swift-toolchain.sh
+          select_xcode_toolchain 2>&1 | tee proof-logs/toolchain.log
+
+      - name: Set up the repository Node and pnpm tools
+        uses: ./.github/actions/setup-node-env
+        with:
+          node-version: "24.22.1"
+          cache-mode: off
+          install-bun: "false"
+          install-deps: "false"
+
+      - name: Install native asset dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --prefer-offline --optional \
+            --filter '@openclaw/mermaid-renderer...' --filter '@openclaw/gateway-protocol...' --filter 'openclaw...' \
+            --config.ignore-scripts=false --config.engine-strict=false \
+            --config.enable-pre-post-scripts=true --config.side-effects-cache=true \
+            2>&1 | tee proof-logs/install.log
+          node scripts/prepare-apple-mermaid.mjs 2>&1 | tee proof-logs/apple-assets.log
+
+      - name: Build the native regression bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift build --package-path apps/macos --build-system native --disable-index-store -Xswiftc -gline-tables-only --build-tests \
+            >proof-logs/swift-build.log 2>&1 || { tail -n 100 proof-logs/swift-build.log; exit 1; }
+
+      - name: Run the expected-failing dashboard regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/test-macos-native.mts default \
+            --package-path apps/macos --build-system native --disable-index-store -Xswiftc -gline-tables-only \
+            --skip-build --disable-xctest --filter personalSignInReachabilityRecovery \
+            >proof-logs/native-regression.log 2>&1 || { tail -n 120 proof-logs/native-regression.log; exit 1; }
+
+      - name: Return native logs and rendered Dashboard captures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dashboard-signin-216163-red-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            proof-logs/
+            ${{ runner.temp }}/openclaw-menu-default-*/
           if-no-files-found: error
           retention-days: 7
