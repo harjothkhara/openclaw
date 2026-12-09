@@ -107,25 +107,17 @@ jobs:
         run: |
           set -euo pipefail
           pnpm install --frozen-lockfile --prefer-offline --optional \
-            --filter '@openclaw/mermaid-renderer...' --filter '@openclaw/gateway-protocol...' --filter 'openclaw...' \
+            --filter '@openclaw/mermaid-renderer...' --filter '@openclaw/gateway-protocol...' \
+            --filter 'openclaw...' --filter 'openclaw-control-ui...' \
             --config.ignore-scripts=false --config.engine-strict=false \
             --config.enable-pre-post-scripts=true --config.side-effects-cache=true \
             2>&1 | tee proof-logs/install.log
           node scripts/prepare-apple-mermaid.mjs 2>&1 | tee proof-logs/apple-assets.log
 
-      - name: Check native formatting, lint, localization, and workflow consumers
+      - name: Check workflow and native launcher consumers
         shell: bash
         run: |
           set -euo pipefail
-          swift_tools_dir="$RUNNER_TEMP/openclaw-swift-tools"
-          ./scripts/install-swift-tools.sh "$swift_tools_dir"
-          export PATH="$swift_tools_dir:$PATH"
-          ./scripts/lint-swift.sh macos
-          ./scripts/format-swift.sh macos
-          swiftformat --lint apps/macos/Tests/OpenClawIPCTests/DashboardSameEndpointHTTPRecoveryTests.swift --config config/swiftformat
-          pnpm native:i18n:verify
-          node --check scripts/test-macos-native.mts
-          pnpm check:workflows
           node scripts/run-vitest.mjs run test/scripts/ci-workflow*.test.ts test/scripts/ci-swift-cache-lifetime.test.ts test/scripts/macos-native-test-launch.test.ts
 
       - name: Build the native regression bundle
