@@ -1,0 +1,52 @@
+name: Dashboard sign-in macOS proof
+run-name: Dashboard 216163 runner canary / ${{ github.sha }}
+
+on:
+  push:
+    branches: [codex/issue-216163-macos-proof]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dashboard-signin-216163-macos
+  cancel-in-progress: false
+
+jobs:
+  runner-canary:
+    if: github.repository == 'harjothkhara/openclaw'
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - name: Check out the exact proof revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/proof/dashboard-signin-216163
+
+      - name: Record runner and proof identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir proof-logs
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse HEAD | tee proof-logs/proof-sha.txt
+          sw_vers | tee proof-logs/macos.txt
+          xcrun swift --version | tee proof-logs/swift.txt
+
+      - name: Compile and run native WebKit capture canary
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun swiftc -parse-as-library .github/proof/dashboard-signin-216163/RenderCanary.swift -o "$RUNNER_TEMP/render-canary" 2>&1 | tee proof-logs/build.log
+          "$RUNNER_TEMP/render-canary" "$PWD/proof-logs/runner-canary.png" 2>&1 | tee proof-logs/render.log
+          test -s proof-logs/runner-canary.png
+
+      - name: Return native rendering logs and PNG
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dashboard-signin-216163-${{ github.run_id }}-${{ github.run_attempt }}
+          path: proof-logs/
+          if-no-files-found: error
+          retention-days: 7
