@@ -55,7 +55,7 @@ jobs:
     needs: runner-canary
     if: github.repository == 'harjothkhara/openclaw'
     runs-on: macos-26-intel
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: Check out the exact upstream baseline
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -118,7 +118,7 @@ jobs:
         run: |
           set -euo pipefail
           swift build --package-path apps/macos --build-system native --disable-index-store -Xswiftc -gline-tables-only --build-tests \
-            >proof-logs/swift-build.log 2>&1 || { tail -n 100 proof-logs/swift-build.log; exit 1; }
+            2>&1 | tee proof-logs/swift-build.log
 
       - name: Run the expected-failing dashboard regression
         shell: bash
@@ -127,7 +127,7 @@ jobs:
           node scripts/test-macos-native.mts default \
             --package-path apps/macos --build-system native --disable-index-store -Xswiftc -gline-tables-only \
             --skip-build --disable-xctest --filter personalSignInReachabilityRecovery \
-            >proof-logs/native-regression.log 2>&1 || { tail -n 120 proof-logs/native-regression.log; exit 1; }
+            2>&1 | tee proof-logs/native-regression.log
 
       - name: Return native logs and rendered Dashboard captures
         if: always()
