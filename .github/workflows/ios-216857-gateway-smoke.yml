@@ -1,0 +1,110 @@
+# Fork-only startup diagnostic, not the native Settings proof.
+name: iOS 216857 Gateway startup smoke
+on:
+  push:
+    branches: [proof/216857-ios-baseline]
+    paths: [.github/workflows/ios-216857-gateway-smoke.yml, proof/ios-216857-smoke/prepare-probe.mjs]
+permissions:
+  contents: read
+jobs:
+  gateway-only:
+    if: github.repository == 'harjothkhara/openclaw' && github.ref == 'refs/heads/proof/216857-ios-baseline'
+    runs-on: xcode-27
+    timeout-minutes: 25
+    env:
+      BASE_SHA: e34e1e4fda167162c2d6d19e1148b26333665682
+      FIXTURE_SHA: 17c773c410aaeacab8a27634d5e0456879fe041d
+    steps:
+      - name: Checkout the exact product base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: openclaw/openclaw
+          ref: e34e1e4fda167162c2d6d19e1148b26333665682
+          persist-credentials: false
+          fetch-tags: false
+      - name: Checkout the exact fixture from the failed run
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 17c773c410aaeacab8a27634d5e0456879fe041d
+          path: .openclaw/tmp/ios-216857-smoke-fixture
+          sparse-checkout: proof/ios-216857
+          persist-credentials: false
+          fetch-tags: false
+      - name: Checkout this diagnostic script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .openclaw/tmp/ios-216857-smoke-driver
+          sparse-checkout: proof/ios-216857-smoke
+          persist-credentials: false
+          fetch-tags: false
+      - uses: ./.github/actions/setup-node-env
+        with:
+          node-version: '24.22.1'
+          install-bun: 'false'
+          cache-mode: 'off'
+          frozen-lockfile: 'true'
+      - name: Build real Gateway runtime only
+        run: pnpm build:runtime
+      - name: Observe startup and readiness before QR issuance
+        id: smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          original="$GITHUB_WORKSPACE/.openclaw/tmp/ios-216857-smoke-fixture"
+          tool="$GITHUB_WORKSPACE/.openclaw/tmp/ios-216857-smoke-driver"
+          test "$(git -C "$original" rev-parse HEAD)" = "$FIXTURE_SHA"
+          test "$(git -C "$tool" rev-parse HEAD)" = "$GITHUB_SHA"
+          scratch="$(mktemp -d "$RUNNER_TEMP/ios-216857-startup.XXXXXX")"
+          safe="$RUNNER_TEMP/ios-216857-startup-safe"
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir -m 700 "$safe"
+          node "$tool/proof/ios-216857-smoke/prepare-probe.mjs" "$original/proof/ios-216857/role-limited-gateway-fixture.mjs" "$scratch/probe.mjs"
+          node --check "$scratch/probe.mjs"
+          status=0
+          RUNNER_TEMP="$scratch" node "$scratch/probe.mjs" "$scratch/input" > "$scratch/wrapper.private" 2>&1 || status=$?
+          node --input-type=module - "$scratch" "$status" > "$safe/startup.json" <<'JS'
+          import { existsSync, readFileSync } from "node:fs";
+          import path from "node:path";
+          const [root,status] = process.argv.slice(2);
+          const read = (f) => existsSync(path.join(root,f)) ? readFileSync(path.join(root,f),"utf8") : "";
+          const allowedCodes = new Set(["EADDRINUSE","EACCES","EPERM","ENOENT","EAGAIN","ECONNREFUSED","ETIMEDOUT","TimeoutError"]);
+          const allowedSignals = new Set(["SIGTERM","SIGKILL","SIGABRT","SIGSEGV","SIGINT"]);
+          const events = read("events.jsonl").trim().split("\n").filter(Boolean).map(JSON.parse).map((e) => {
+            switch(e.kind) {
+              case "spawn": return {kind:e.kind};
+              case "child-error": case "probe-error": return {kind:e.kind, code:allowedCodes.has(e.code)?e.code:"other"};
+              case "child-exit": return {kind:e.kind, code:Number.isInteger(e.code)?e.code:null, signal:allowedSignals.has(e.signal)?e.signal:null};
+              case "readiness": return {kind:e.kind, http:Number.isInteger(e.http)?e.http:null};
+              case "startup-verdict": return {kind:e.kind, ready:e.ready===true, ownedChildExitedBeforeCleanup:e.ownedChildExitedBeforeCleanup===true};
+              default: return {kind:"unknown"};
+            }
+          });
+          const checks = [
+            [/EADDRINUSE/i,"bind-address-in-use"], [/EACCES|EPERM|permission denied/i,"permission-denied"],
+            [/invalid config|config validation failed|unrecognized key/i,"configuration-rejected"],
+            [/ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|cannot find module|cannot find package/i,"runtime-module-missing"],
+            [/compiled artifacts|build artifacts/i,"compiled-artifact-reference"],
+            [/requires Node|unsupported Node/i,"node-version-rejected"],
+            [/sqlite.*(error|failed)|SQLITE_[A-Z]+/i,"sqlite-error"],
+            [/trusted.proxy.*(requires|must|invalid)/i,"trusted-proxy-config-reference"],
+            [/heap out of memory|allocation failed/i,"memory-exhaustion"], [/warning/i,"warning"],
+          ];
+          const logs = ["child.stdout.private","child.stderr.private","wrapper.private"].map((f) => {
+            const raw = read(f);
+            return {stream:f,bytes:Buffer.byteLength(raw),classifications:checks.filter(([rx])=>rx.test(raw)).map(([,x])=>x)};
+          });
+          console.log(JSON.stringify({base:process.env.BASE_SHA,fixture:process.env.FIXTURE_SHA,platform:process.platform,node:process.version,wrapperExit:Number(status),events,logs},null,2));
+          JS
+          printf 'receipt=true\n' >> "$GITHUB_OUTPUT"
+          test "$status" = 0
+      - name: Upload only allowlisted startup facts
+        if: ${{ !cancelled() && steps.smoke.outputs.receipt == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-216857-startup-${{ github.run_id }}
+          path: ${{ runner.temp }}/ios-216857-startup-safe/startup.json
+          if-no-files-found: error
+          retention-days: 7
