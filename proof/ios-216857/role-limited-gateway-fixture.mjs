@@ -264,11 +264,31 @@ try {
     });
   });
   phase = "mint and retain the real setup code";
-  const { stdout } = await promisify(execFile)(process.execPath, [
-    "openclaw.mjs", "qr", "--setup-code-only", "--url", "ws://" + host + ":" + frontPort,
-  ], { env, timeout: 30_000 });
+  let stdout;
+  try {
+    ({ stdout } = await promisify(execFile)(process.execPath, [
+      "openclaw.mjs", "qr", "--setup-code-only", "--url", "ws://" + host + ":" + frontPort,
+    ], { env, timeout: 120_000 }));
+  } catch (error) {
+    const { code, killed, signal } = error ?? {};
+    console.error(JSON.stringify({
+      event: "ios-216857-setup-code-failed",
+      code: allowedErrors.has(code) || code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? code : null,
+      killed: killed === true,
+      signal: allowedSignals.has(signal) ? signal : null,
+      exitStatus: Number.isInteger(code) ? code : null,
+    }));
+    throw new Error("Gateway CLI setup-code command failed");
+  }
   const setup = stdout.trim();
   if (!/^[A-Za-z0-9_-]+={0,2}$/.test(setup) || setup.length < 32) {
+    console.error(JSON.stringify({
+      event: "ios-216857-setup-code-failed",
+      code: "INVALID_SETUP_CODE_OUTPUT",
+      killed: false,
+      signal: null,
+      exitStatus: 0,
+    }));
     throw new Error("Gateway CLI did not emit one setup code");
   }
   await writeFile(path.join(input, "setup-code"), setup + "\n", { mode: 0o600 });
