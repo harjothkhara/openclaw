@@ -108,7 +108,7 @@ jobs:
           input="$private/input"
           node "$overlay/role-limited-gateway-fixture.mjs" "$input" &
           fixture=$!
-          for ((i=0; i<120; i++)); do
+          for ((i=0; i<480; i++)); do
             [[ -s "$input/receipt-url" && -s "$input/setup-code" ]] && break
             kill -0 "$fixture"
             sleep 1
