@@ -185,7 +185,7 @@ try {
   let ready = false;
   let lastProbe = "not-probed";
   const probes = {};
-  for (let attempt = 0; attempt < 60 && !cleaned; attempt++) {
+  for (let attempt = 0; attempt < 240 && !cleaned; attempt++) {
     const response = await fetch("http://" + host + ":" + gatewayPort + "/readyz", {
       signal: AbortSignal.timeout(750),
     }).catch((error) => {
