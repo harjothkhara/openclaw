@@ -1,0 +1,150 @@
+# Keep this workflow and proof overlay out of the product PR.
+name: iOS 216857 live Settings baseline
+on:
+  push:
+    branches: [proof/216857-ios-baseline]
+    paths: ['.github/workflows/ios-216857-settings-baseline.yml', 'proof/ios-216857/**']
+permissions:
+  contents: read
+jobs:
+  baseline:
+    if: github.repository == 'harjothkhara/openclaw' && github.ref == 'refs/heads/proof/216857-ios-baseline'
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      BASE_SHA: e34e1e4fda167162c2d6d19e1148b26333665682
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+    steps:
+      - name: Checkout exact upstream product base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: openclaw/openclaw
+          ref: e34e1e4fda167162c2d6d19e1148b26333665682
+          persist-credentials: false
+          fetch-tags: false
+      - name: Checkout exact fork proof overlay
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .openclaw/tmp/ios-216857-overlay
+          sparse-checkout: proof/ios-216857
+          persist-credentials: false
+          fetch-tags: false
+      - name: Set up repository dependencies
+        uses: ./.github/actions/setup-node-env
+        with:
+          node-version: '24.22.1'
+          install-bun: 'false'
+          cache-mode: 'off'
+          frozen-lockfile: 'true'
+      - name: Install repository-pinned Swift tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift_tools="$RUNNER_TEMP/ios-216857-swift-tools"
+          ./scripts/install-swift-tools.sh "$swift_tools"
+          printf '%s\n' "$swift_tools" >> "$GITHUB_PATH"
+      - name: Build and prove native Settings on the real Gateway
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          private="$(mktemp -d "$RUNNER_TEMP/ios-216857-private.XXXXXX")"
+          safe="$RUNNER_TEMP/ios-216857-settings-safe"
+          overlay="$GITHUB_WORKSPACE/.openclaw/tmp/ios-216857-overlay/proof/ios-216857"
+          sim= fixture= phase=prepare
+          cleanup() {
+            local status=$?
+            trap - EXIT
+            if [[ -n "$fixture" ]]; then kill "$fixture" 2>/dev/null || true; wait "$fixture" || true; fi
+            if [[ -n "$sim" ]]; then xcrun simctl shutdown "$sim" 2>/dev/null || true; xcrun simctl delete "$sim" || status=1; fi
+            rm -rf -- "$private"
+            if [[ "$status" != 0 ]]; then echo "::error::iOS baseline stopped at: $phase. No raw results uploaded."; fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C "$overlay" rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code HEAD -- apps/ios/Sources apps/ios/project.yml apps/shared src
+          ./scripts/check-swift-tools.sh
+          xcodebuild -version | tee "$private/xcode-version.txt"
+          awk '/^Xcode / { split($2,v,"."); ok=(v[1]>27 || (v[1]==27 && v[2]>=1)) } END { exit !ok }' "$private/xcode-version.txt"
+          xcodebuild -showsdks | tee "$private/xcode-sdks.txt"
+          xcrun simctl list devices available --json > "$private/devices.json"
+          xcrun simctl list runtimes --json > "$private/runtimes.json"
+          xcrun simctl list devicetypes --json > "$private/device-types.json"
+          ./scripts/install-xcodegen.sh "$private/tools"
+          export PATH="$RUNNER_TEMP/ios-216857-swift-tools:$private/tools:$HOME/.cargo/bin:$PATH"
+          watch_toolchain="$(awk -F '"' '/^channel =/ { print $2; exit }' apps/shared/OpenClawWatchRTC/rust-toolchain.toml)"
+          test -n "$watch_toolchain"
+          rustup toolchain install "$watch_toolchain" --profile minimal --component rust-src
+          test ! -e apps/ios/UITests/RoleLimitedGatewayBaselineUITests.swift
+          cp "$overlay/RoleLimitedGatewayBaselineUITests.swift" apps/ios/UITests/
+          phase=gateway-build
+          pnpm build:runtime
+          phase=simulator-create-and-boot
+          runtime="$(jq -er '[.runtimes[] | select(.isAvailable and (.identifier | startswith("com.apple.CoreSimulator.SimRuntime.iOS-")))] | sort_by(.version | split(".") | map(tonumber)) | last | .identifier' "$private/runtimes.json")"
+          device="$(jq -er '.devicetypes[] | select(.name == "iPhone 17") | .identifier' "$private/device-types.json")"
+          sim="$(xcrun simctl create "openclaw-216857-$GITHUB_RUN_ID" "$device" "$runtime")"
+          xcrun simctl boot "$sim"
+          xcrun simctl bootstatus "$sim" -b
+          phase=native-build-for-testing
+          pnpm ios:gen
+          build=(-project apps/ios/OpenClaw.xcodeproj -scheme OpenClawUITests -configuration Debug
+                 -destination "platform=iOS Simulator,id=$sim" -derivedDataPath "$private/DerivedData" -parallel-testing-enabled NO)
+          # Same ad-hoc Keychain signing as scripts/lib/ios-release-e2e-native.ts.
+          xcodebuild "${build[@]}" CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual \
+            PROVISIONING_PROFILE= PROVISIONING_PROFILE_SPECIFIER= \
+            build-for-testing >"$private/build-for-testing.log" 2>&1
+          phase=real-gateway-and-setup-code
+          input="$private/input"
+          node "$overlay/role-limited-gateway-fixture.mjs" "$input" &
+          fixture=$!
+          for ((i=0; i<120; i++)); do
+            [[ -s "$input/receipt-url" && -s "$input/setup-code" ]] && break
+            kill -0 "$fixture"
+            sleep 1
+          done
+          test -s "$input/setup-code" && test -s "$input/receipt-url"
+          setup="$(<"$input/setup-code")"
+          receipt="$(<"$input/receipt-url")"
+          rm -- "$input/setup-code"
+          phase=live-operator-hello-and-Settings-XCTest
+          result="$private/RoleLimitedGatewayBaseline.xcresult"
+          TEST_RUNNER_OPENCLAW_IOS_216857_SETUP_CODE="$setup" \
+          TEST_RUNNER_OPENCLAW_IOS_216857_RECEIPT_URL="$receipt" \
+            xcodebuild "${build[@]}" -collect-test-diagnostics never -resultBundlePath "$result" \
+              -only-testing:OpenClawUITests/RoleLimitedGatewayBaselineUITests/testRoleLimitedOperatorStillOffersPairingAndCamera \
+              test-without-building >"$private/test.log" 2>&1
+          unset setup receipt
+          phase=allowlisted-proof-export
+          mkdir -m 700 "$safe"
+          xcrun xcresulttool get test-results summary --path "$result" --compact \
+            | jq -e '{result,passedTests,failedTests,skippedTests} | select(.result == "Passed" and .passedTests == 1 and .failedTests == 0 and .skippedTests == 0)' \
+            > "$safe/summary.json"
+          xcrun xcresulttool export attachments --path "$result" --output-path "$private/attachments"
+          for name in 216857-operator-hello 216857-upgrade-access 216857-pair-gateway 216857-scan-camera-prompt; do
+            item="$(jq -er --arg name "$name" '[.. | objects | select((.suggestedHumanReadableName? // "") | test("^" + $name + "([_.-]|$)")) | .exportedFileName] | select(length == 1) | first | select(test("^[A-Za-z0-9_.-]+$")) | select(. != "." and . != "..")' "$private/attachments/manifest.json")"
+            file="$private/attachments/$item"
+            test -f "$file" && test ! -L "$file"
+            if [[ "$name" == 216857-operator-hello ]]; then
+              jq -e 'select(.clientId == "openclaw-ios" and .role == "operator" and .roleAllowsAdmin == false and (.scopes | sort) == ["operator.read", "operator.write"]) | {clientId,role,roleAllowsAdmin,scopes}' "$file" > "$safe/$name.json"
+            else
+              test "$(od -An -tx1 -N8 "$file" | tr -d ' \n')" = '89504e470d0a1a0a'
+              cp "$file" "$safe/$name.png"
+            fi
+          done
+          git rev-parse HEAD > "$safe/base-sha.txt"
+          printf '%s\n' "$GITHUB_SHA" > "$safe/proof-head.txt"
+          printf '%s\n' "$runtime" "$device" > "$safe/simulator.txt"
+          cp "$private/xcode-version.txt" "$private/xcode-sdks.txt" "$safe/"
+      - name: Upload only allowlisted proof
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-216857-settings-baseline-${{ github.run_id }}
+          path: ${{ runner.temp }}/ios-216857-settings-safe/
+          if-no-files-found: error
+          retention-days: 7

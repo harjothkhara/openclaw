@@ -1,0 +1,208 @@
+// Fork-only proof fixture. Run from the pinned product checkout on a disposable xcode-27 runner.
+import { spawn, execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import { once } from "node:events";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+
+const { WebSocket, WebSocketServer } = createRequire(path.resolve("package.json"))("ws");
+const host = "127.0.0.1";
+const proofPath = "/ios-216857/operator-hello";
+const runnerTemp = process.env.RUNNER_TEMP;
+if (process.env.GITHUB_REPOSITORY !== "harjothkhara/openclaw" ||
+    process.env.GITHUB_REF !== "refs/heads/proof/216857-ios-baseline" || !runnerTemp) {
+  throw new Error("Run only in the owned fork proof lane on its disposable runner");
+}
+const [rawDirectory] = process.argv.slice(2);
+const scratch = await mkdtemp(path.join(runnerTemp, "ios-216857-gateway-"));
+const input = path.resolve(rawDirectory ?? "");
+if (!input.startsWith(path.resolve(runnerTemp) + path.sep)) {
+  await rm(scratch, { recursive: true, force: true });
+  throw new Error("Fixture input directory must be beneath RUNNER_TEMP");
+}
+let child;
+let receipt;
+let cleaned = false;
+let ownsInput = false;
+let phase = "create private input directory";
+const sockets = new Set();
+const server = createServer((req, res) => {
+  if (req.method === "GET" && req.url === proofPath) {
+    res.writeHead(receipt ? 200 : 404, {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+    }).end(JSON.stringify(receipt?.value ?? {}));
+  } else {
+    res.writeHead(404).end();
+  }
+});
+const websocket = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
+const listen = async (target) => {
+  target.listen(0, host);
+  await once(target, "listening");
+  return target.address().port;
+};
+const cleanup = async () => {
+  if (cleaned) return;
+  cleaned = true;
+  for (const socket of sockets) socket.terminate();
+  server.close();
+  if (child?.pid && child.exitCode === null && child.signalCode === null) {
+    const exited = once(child, "exit");
+    child.kill("SIGTERM");
+    await Promise.race([exited, delay(4000)]);
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await exited;
+    }
+  }
+  if (ownsInput) await rm(input, { recursive: true, force: true });
+  await rm(scratch, { recursive: true, force: true });
+};
+const parse = (wire) => {
+  try { return JSON.parse(wire.toString()); } catch { return null; }
+};
+
+try {
+  // Reject an existing input directory so a stale setup result can never be reused.
+  await mkdir(input, { mode: 0o700 });
+  ownsInput = true;
+  phase = "start isolated Gateway";
+  const frontPort = await listen(server);
+  const portReservation = createServer();
+  const gatewayPort = await listen(portReservation);
+  await new Promise((resolve) => portReservation.close(resolve));
+  const config = path.join(scratch, "openclaw.json");
+  const identity = "ios-216857@example.test";
+  const assertion = "x-openclaw-proof-" + randomUUID();
+  const scopes = ["operator.read", "operator.write"];
+  await writeFile(config, JSON.stringify({
+    gateway: {
+      mode: "local",
+      bind: "loopback",
+      port: gatewayPort,
+      controlUi: { enabled: false },
+      trustedProxies: [host],
+      auth: {
+        mode: "trusted-proxy",
+        trustedProxy: {
+          userHeader: "x-forwarded-user",
+          requiredHeaders: ["x-forwarded-proto", assertion],
+          allowUsers: [identity],
+          allowLoopback: true,
+        },
+      },
+      roles: {
+        default: "ios-proof-reader-writer",
+        definitions: {
+          "ios-proof-reader-writer": { sessions: { others: "none" }, agents: ["main"], scopes },
+        },
+      },
+    },
+  }), { mode: 0o600 });
+  const env = {
+    PATH: process.env.PATH,
+    HOME: scratch,
+    TMPDIR: scratch,
+    OPENCLAW_HOME: scratch,
+    OPENCLAW_CONFIG_PATH: config,
+    OPENCLAW_STATE_DIR: scratch,
+    OPENCLAW_SKIP_CHANNELS: "1",
+    OPENCLAW_SKIP_PROVIDERS: "1",
+    OPENCLAW_SKIP_CRON: "1",
+    OPENCLAW_SKIP_BROWSER_CONTROL_SERVER: "1",
+    OPENCLAW_SKIP_CANVAS_HOST: "1",
+  };
+  child = spawn(process.execPath, ["openclaw.mjs", "gateway", "--bind", "loopback"], {
+    env, stdio: "ignore",
+  });
+  child.once("error", () => { process.exitCode = 1; void cleanup(); });
+  child.once("exit", () => { if (!cleaned) { process.exitCode = 1; void cleanup(); } });
+  process.once("SIGTERM", () => { void cleanup(); });
+  process.once("SIGINT", () => { void cleanup(); });
+  let ready = false;
+  for (let attempt = 0; attempt < 60 && !cleaned; attempt++) {
+    const response = await fetch("http://" + host + ":" + gatewayPort + "/readyz", {
+      signal: AbortSignal.timeout(750),
+    }).catch(() => null);
+    if (response?.ok) { ready = true; break; }
+    await delay(1000);
+  }
+  if (!ready || cleaned) throw new Error("Isolated Gateway did not become ready");
+
+  // Follow the same dedicated loopback proxy attribution pattern as browserProxyAuth.
+  // Never forward any caller-supplied headers or grant authority at this relay.
+  server.on("upgrade", (req, socket, head) => {
+    if (req.url !== "/" || req.socket.remoteAddress !== host) return socket.destroy();
+    websocket.handleUpgrade(req, socket, head, (front) => {
+      const back = new WebSocket("ws://" + host + ":" + gatewayPort, {
+        maxPayload: 8 * 1024 * 1024,
+        headers: {
+          "x-forwarded-user": identity,
+          "x-forwarded-for": "203.0.113.50",
+          "x-forwarded-proto": "http",
+          [assertion]: "runner-assertion",
+        },
+      });
+      sockets.add(front);
+      sockets.add(back);
+      let connectId;
+      const close = () => {
+        if (receipt?.front === front) receipt = undefined;
+        sockets.delete(front);
+        sockets.delete(back);
+        front.terminate();
+        back.terminate();
+      };
+      front.on("close", close).on("error", close);
+      back.on("close", close).on("error", close);
+      front.on("message", (wire, binary) => {
+        if (back.readyState !== WebSocket.OPEN) return close();
+        const frame = parse(wire);
+        if (frame?.type === "req" && frame.method === "connect" &&
+            frame.params?.role === "operator" && frame.params?.client?.id === "openclaw-ios") {
+          connectId = frame.id;
+        }
+        back.send(wire, { binary });
+      });
+      back.on("message", (wire, binary) => {
+        if (front.readyState !== WebSocket.OPEN) return close();
+        const frame = connectId === undefined ? null : parse(wire);
+        const hello = frame?.type === "res" && frame.id === connectId && frame.ok === true &&
+          frame.payload?.type === "hello-ok" ? frame.payload : undefined;
+        front.send(wire, { binary }, (error) => {
+          if (error) return close();
+          if (hello?.auth?.role === "operator" && typeof hello.auth.roleAllowsAdmin === "boolean" &&
+              Array.isArray(hello.auth.scopes) && hello.auth.scopes.every((scope) => typeof scope === "string")) {
+            connectId = undefined;
+            receipt = { front, value: {
+              clientId: "openclaw-ios",
+              role: hello.auth.role,
+              roleAllowsAdmin: hello.auth.roleAllowsAdmin,
+              scopes: hello.auth.scopes,
+            } };
+          }
+        });
+      });
+    });
+  });
+  phase = "mint and retain the real setup code";
+  const { stdout } = await promisify(execFile)(process.execPath, [
+    "openclaw.mjs", "qr", "--setup-code-only", "--url", "ws://" + host + ":" + frontPort,
+  ], { env, timeout: 30_000 });
+  const setup = stdout.trim();
+  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(setup) || setup.length < 32) {
+    throw new Error("Gateway CLI did not emit one setup code");
+  }
+  await writeFile(path.join(input, "setup-code"), setup + "\n", { mode: 0o600 });
+  await writeFile(path.join(input, "receipt-url"), "http://" + host + ":" + frontPort + proofPath + "\n",
+    { mode: 0o600 });
+} catch {
+  console.error(`Isolated iOS fixture failed at: ${phase}. No credentials were logged.`);
+  process.exitCode = 1;
+  await cleanup();
+}
