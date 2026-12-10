@@ -55,6 +55,11 @@ final class RoleLimitedGatewayBaselineUITests: XCTestCase {
         input.tap()
         input.typeText(setupCode)
         app.buttons["Apply"].tap()
+        // Applying the code only stages the link; Connect starts the enrollment.
+        XCTAssertTrue(app.buttons["Use Manual Setup"].waitForExistence(timeout: 10), "step:manual-entry")
+        let connect = app.buttons["Connect"]
+        XCTAssertTrue(connect.wait(for: \.isHittable, toEqual: true, timeout: 5), "step:connected")
+        connect.tap()
         XCTAssertTrue(app.staticTexts["You're connected"].waitForExistence(timeout: 60),
                       "step:connected Real enrollment did not connect")
         app.buttons["Go to Chat"].tap()
