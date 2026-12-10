@@ -168,8 +168,23 @@ jobs:
           if ((test_status != 0)); then
             duration=$((SECONDS - test_started))
             failure="$private/xctest-failure.safe.json"
+            relay=null
+            if [[ -s "$input.relay-counters.json" ]]; then
+              relay="$(jq -ces '
+                def from($allowed): . as $value | if any($allowed[]; . == $value) then $value else null end;
+                if length == 1 and (.[0] | type) == "object" then .[0] else error("relay-unavailable") end
+                | select((.upgradesSeen | type) == "number" and .upgradesSeen >= 0 and .upgradesSeen <= 100000
+                    and .upgradesSeen == (.upgradesSeen | floor)
+                    and (.connectResponseObserved | type) == "boolean" and (.helloReceiptPosted | type) == "boolean")
+                | {upgradesSeen,connectResponseObserved,helloReceiptPosted,
+                    firstHttpStatus: (.firstHttpStatus | from([101,400,401,403,404,408,426,429,500,502,503,504])),
+                    firstCloseCode: (.firstCloseCode | from([1000,1001,1002,1006,1008,1009,1011,1012,1013])),
+                    firstConnectError: (.firstConnectError | from(["protocol-mismatch","pairing-required",
+                      "device-identity-required","auth-required","forbidden","invalid-request","unavailable","other"]))}
+              ' "$input.relay-counters.json" 2>/dev/null)" || relay=null
+            fi
             if ! xcrun xcresulttool get test-results summary --path "$result" --compact 2>/dev/null \
-              | jq -es --argjson duration "$duration" '
+              | jq -es --argjson duration "$duration" --argjson relay "$relay" '
                 def count: if type == "number" and . >= 0 and . <= 100000 and . == floor
                   then . else error("summary-unavailable") end;
                 def category:
@@ -181,7 +196,7 @@ jobs:
                       .testIdentifierString == ("OpenClawUITests/" + $test + "()")
                     ) then
                       (.failureText | if type == "string" then . else "" end) as $text
-                      | ["step:onboarding", "step:local-network", "step:manual-entry", "step:connected",
+                      | ["step:onboarding", "step:local-network", "step:manual-entry", "step:connect-button", "step:connected",
                          "step:settings", "step:hello-receipt", "step:camera-prompt"]
                       | map(. as $marker | select($text
                           | test("(^|[^A-Za-z0-9_:-])" + $marker + "($|[^A-Za-z0-9_:-])")))
@@ -197,13 +212,14 @@ jobs:
                       elif .result == "Canceled" or .result == "Cancelled" then "Canceled"
                       else "Unknown" end),
                     durationSeconds: $duration,
+                    relay: $relay,
                     failureCategories: ((.testFailures // [])
                       | if type == "array" then map(category) | unique else error("summary-unavailable") end
                       | if length == 0 then ["unknown"] else . end)
                   }
               ' 2>/dev/null > "$failure"; then
-              printf '{"passedTests":null,"failedTests":null,"result":"Unavailable","durationSeconds":%d,"failureCategories":["summary-unavailable"]}\n' \
-                "$duration" > "$failure" || exit "$test_status"
+              printf '{"passedTests":null,"failedTests":null,"result":"Unavailable","durationSeconds":%d,"failureCategories":["summary-unavailable"],"relay":%s}\n' \
+                "$duration" "$relay" > "$failure" || exit "$test_status"
             fi
             if mv -- "$failure" "$RUNNER_TEMP/ios-216857-xctest-failure.json"; then
               printf 'xctest_failure_summary=true\n' >> "$GITHUB_OUTPUT" || true

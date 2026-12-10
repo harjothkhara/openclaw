@@ -1,7 +1,7 @@
 // Fork-only proof fixture. Run from the pinned product checkout on a disposable xcode-27 runner.
 import { spawn, execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync, renameSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -31,6 +31,36 @@ let cleaned = false;
 let ownsInput = false;
 let phase = "create private input directory";
 const sockets = new Set();
+const relay = {
+  upgradesSeen: 0,
+  connectResponseObserved: false,
+  helloReceiptPosted: false,
+  firstHttpStatus: null,
+  firstCloseCode: null,
+  firstConnectError: null,
+};
+const httpCodes = new Set([101, 400, 401, 403, 404, 408, 426, 429, 500, 502, 503, 504]);
+const closeCodes = new Set([1000, 1001, 1002, 1006, 1008, 1009, 1011, 1012, 1013]);
+const connectErrors = new Map([
+  ["PROTOCOL_MISMATCH", "protocol-mismatch"], ["PAIRING_REQUIRED", "pairing-required"],
+  ["DEVICE_IDENTITY_REQUIRED", "device-identity-required"], ["AUTH_REQUIRED", "auth-required"],
+  ["FORBIDDEN", "forbidden"], ["INVALID_REQUEST", "invalid-request"], ["UNAVAILABLE", "unavailable"],
+]);
+const saveRelay = () => {
+  if (cleaned) return;
+  try {
+    const tmp = input + ".relay-counters.tmp";
+    writeFileSync(tmp, JSON.stringify(relay), { mode: 0o600 });
+    renameSync(tmp, input + ".relay-counters.json");
+  } catch {
+    // Diagnostics must not change enrollment or relay behavior.
+  }
+};
+const observeHttp = (code) => {
+  if (relay.firstHttpStatus !== null || !httpCodes.has(code)) return;
+  relay.firstHttpStatus = code;
+  saveRelay();
+};
 const server = createServer((req, res) => {
   if (req.method === "GET" && req.url === proofPath) {
     res.writeHead(receipt ? 200 : 404, {
@@ -72,6 +102,7 @@ try {
   // Reject an existing input directory so a stale setup result can never be reused.
   await mkdir(input, { mode: 0o700 });
   ownsInput = true;
+  saveRelay();
   phase = "start isolated Gateway";
   const frontPort = await listen(server);
   const portReservation = createServer();
@@ -210,10 +241,16 @@ try {
   // Follow the same dedicated loopback proxy attribution pattern as browserProxyAuth.
   // Never forward any caller-supplied headers or grant authority at this relay.
   server.on("upgrade", (req, socket, head) => {
+    relay.upgradesSeen += 1;
+    saveRelay();
     if (req.url !== "/" || req.socket.remoteAddress !== host) return socket.destroy();
     websocket.handleUpgrade(req, socket, head, (front) => {
       const back = new WebSocket("ws://" + host + ":" + gatewayPort, {
         maxPayload: 8 * 1024 * 1024,
+        finishRequest(request) {
+          request.prependOnceListener("response", (response) => observeHttp(response.statusCode));
+          request.end();
+        },
         headers: {
           "x-forwarded-user": identity,
           "x-forwarded-for": "203.0.113.50",
@@ -223,8 +260,14 @@ try {
       });
       sockets.add(front);
       sockets.add(back);
+      back.once("upgrade", (response) => observeHttp(response.statusCode));
+      let requestId;
       let connectId;
-      const close = () => {
+      const close = (code) => {
+        if (relay.firstCloseCode === null && closeCodes.has(code)) {
+          relay.firstCloseCode = code;
+          saveRelay();
+        }
         if (receipt?.front === front) receipt = undefined;
         sockets.delete(front);
         sockets.delete(back);
@@ -236,6 +279,9 @@ try {
       front.on("message", (wire, binary) => {
         if (back.readyState !== WebSocket.OPEN) return close();
         const frame = parse(wire);
+        if (frame?.type === "req" && frame.method === "connect" && typeof frame.id === "string") {
+          requestId = frame.id;
+        }
         if (frame?.type === "req" && frame.method === "connect" &&
             frame.params?.role === "operator" && frame.params?.client?.id === "openclaw-ios") {
           connectId = frame.id;
@@ -244,7 +290,16 @@ try {
       });
       back.on("message", (wire, binary) => {
         if (front.readyState !== WebSocket.OPEN) return close();
-        const frame = connectId === undefined ? null : parse(wire);
+        const frame = requestId === undefined && connectId === undefined ? null : parse(wire);
+        if (requestId !== undefined && frame?.type === "res" && frame.id === requestId) {
+          requestId = undefined;
+          relay.connectResponseObserved = true;
+          if (frame.ok === false && relay.firstConnectError === null) {
+            relay.firstConnectError = connectErrors.get(frame.error?.details?.code) ??
+              connectErrors.get(frame.error?.code) ?? "other";
+          }
+          saveRelay();
+        }
         const hello = frame?.type === "res" && frame.id === connectId && frame.ok === true &&
           frame.payload?.type === "hello-ok" ? frame.payload : undefined;
         front.send(wire, { binary }, (error) => {
@@ -258,6 +313,8 @@ try {
               roleAllowsAdmin: hello.auth.roleAllowsAdmin,
               scopes: hello.auth.scopes,
             } };
+            relay.helloReceiptPosted = true;
+            saveRelay();
           }
         });
       });
