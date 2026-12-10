@@ -1,0 +1,105 @@
+# Fork-only diagnostic; do not include this workflow in the product PR.
+# This preflight proves toolchain/build/launch only, not the role-limited Settings behavior.
+name: iOS 216857 baseline preflight
+
+on:
+  push:
+    branches: [proof/216857-ios-baseline]
+    paths: [.github/workflows/ios-216857-baseline.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-preflight:
+    if: github.repository == 'harjothkhara/openclaw' && github.ref == 'refs/heads/proof/216857-ios-baseline'
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      BASE_SHA: e34e1e4fda167162c2d6d19e1148b26333665682
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+    steps:
+      - name: Checkout the exact upstream product baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: openclaw/openclaw
+          ref: e34e1e4fda167162c2d6d19e1148b26333665682
+          persist-credentials: false
+          fetch-tags: false
+
+      - name: Record Xcode and simulator inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/ios-216857-safe"
+          mkdir -p "$proof"
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          git rev-parse HEAD | tee "$proof/base-sha.txt"
+          xcodebuild -version | tee "$proof/xcode-version.txt"
+          awk '/^Xcode / { split($2, v, "."); ok = (v[1] > 27 || (v[1] == 27 && v[2] >= 1)) } END { exit !ok }' "$proof/xcode-version.txt"
+          xcodebuild -showsdks | tee "$proof/xcode-sdks.txt"
+          grep -Eq 'watchos[0-9]' "$proof/xcode-sdks.txt"
+          grep -Eq 'iphonesimulator[0-9]' "$proof/xcode-sdks.txt"
+          xcrun simctl list devices available --json > "$proof/devices.json"
+          xcrun simctl list runtimes --json > "$proof/runtimes.json"
+          xcrun simctl list devicetypes --json > "$proof/device-types.json"
+          if command -v mobilebuildmcp >/dev/null; then
+            mobilebuildmcp --version | tee "$proof/mobilebuildmcp.txt"
+          else
+            echo 'MobileBuildMCP not on runner PATH; native pairing has not been attempted.' | tee "$proof/mobilebuildmcp.txt"
+          fi
+
+      - name: Prepare repository Node and pnpm dependencies
+        uses: ./.github/actions/setup-node-env
+        with:
+          node-version: '24.22.1'
+          install-bun: 'false'
+          cache-mode: 'off'
+          frozen-lockfile: 'true'
+
+      - name: Install pinned XcodeGen and Watch Rust tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/ios-216857-tools"
+          ./scripts/install-xcodegen.sh "$tools"
+          echo "$tools" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          watch_toolchain="$(awk -F '"' '/^channel =/ { print $2; exit }' apps/shared/OpenClawWatchRTC/rust-toolchain.toml)"
+          test -n "$watch_toolchain"
+          rustup toolchain install "$watch_toolchain" --profile minimal --component rust-src
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Generate, build, boot, install, and launch
+        shell: bash
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/ios-216857-safe"
+          derived="$RUNNER_TEMP/ios-216857-derived"
+          pnpm ios:gen
+          runtime="$(jq -er '[.runtimes[] | select(.isAvailable and (.identifier | startswith("com.apple.CoreSimulator.SimRuntime.iOS-")))] | sort_by(.version | split(".") | map(tonumber)) | last | .identifier' "$proof/runtimes.json")"
+          device="$(jq -er '.devicetypes[] | select(.name == "iPhone 17") | .identifier' "$proof/device-types.json")"
+          sim="$(xcrun simctl create "openclaw-216857-baseline-$GITHUB_RUN_ID" "$device" "$runtime")"
+          trap 'xcrun simctl shutdown "$sim" 2>/dev/null || true; xcrun simctl delete "$sim" || true' EXIT
+          printf 'runtime=%s\ndevice=%s\n' "$runtime" "$device" | tee "$proof/simulator.txt"
+          xcrun simctl boot "$sim"
+          xcrun simctl bootstatus "$sim" -b
+          xcodebuild -project apps/ios/OpenClaw.xcodeproj -scheme OpenClaw \
+            -configuration Debug -destination "platform=iOS Simulator,id=$sim" \
+            -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO build \
+            | tee "$proof/build.log"
+          app="$derived/Build/Products/Debug-iphonesimulator/OpenClaw.app"
+          bundle="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")"
+          xcrun simctl install "$sim" "$app"
+          xcrun simctl launch "$sim" "$bundle" | tee "$proof/app-launch.txt"
+          printf '\n**Preflight only.** No Gateway handshake, Settings assertion, or baseline reproduction was attempted.\n' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Retain non-authenticated preflight diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-216857-preflight-${{ github.run_id }}
+          path: ${{ runner.temp }}/ios-216857-safe/
+          if-no-files-found: warn
+          retention-days: 7
