@@ -45,6 +45,7 @@ jobs:
           ./scripts/install-swift-tools.sh "$swift_tools"
           printf '%s\n' "$swift_tools" >> "$GITHUB_PATH"
       - name: Build and prove native Settings on the real Gateway
+        id: live-proof
         shell: bash
         run: |
           set -euo pipefail
@@ -55,12 +56,16 @@ jobs:
           overlay="$GITHUB_WORKSPACE/.openclaw/tmp/ios-216857-overlay/proof/ios-216857"
           sim= fixture= phase=prepare
           cleanup() {
-            local status=$?
+            local status=$? teardown=0
             trap - EXIT
-            if [[ -n "$fixture" ]]; then kill "$fixture" 2>/dev/null || true; wait "$fixture" || true; fi
-            if [[ -n "$sim" ]]; then xcrun simctl shutdown "$sim" 2>/dev/null || true; xcrun simctl delete "$sim" || status=1; fi
-            rm -rf -- "$private"
+            if [[ -n "$fixture" ]]; then kill "$fixture" 2>/dev/null || true; wait "$fixture" || teardown=1; fi
+            if [[ -n "$sim" ]]; then xcrun simctl shutdown "$sim" 2>/dev/null || true; xcrun simctl delete "$sim" || teardown=1; fi
+            rm -rf -- "$private" || teardown=1
             if [[ "$status" != 0 ]]; then echo "::error::iOS baseline stopped at: $phase. No raw results uploaded."; fi
+            if [[ "$teardown" != 0 ]]; then
+              echo "::error::iOS baseline teardown failed. Only completed allowlisted proof is eligible for upload."
+              if [[ "$status" == 0 ]]; then status=1; fi
+            fi
             exit "$status"
           }
           trap cleanup EXIT
@@ -141,7 +146,9 @@ jobs:
           printf '%s\n' "$GITHUB_SHA" > "$safe/proof-head.txt"
           printf '%s\n' "$runtime" "$device" > "$safe/simulator.txt"
           cp "$private/xcode-version.txt" "$private/xcode-sdks.txt" "$safe/"
+          printf 'proof_complete=true\n' >> "$GITHUB_OUTPUT"
       - name: Upload only allowlisted proof
+        if: ${{ !cancelled() && steps.live-proof.outputs.proof_complete == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ios-216857-settings-baseline-${{ github.run_id }}

@@ -37,6 +37,16 @@ final class RoleLimitedGatewayBaselineUITests: XCTestCase {
         let next = app.buttons["Continue"]
         XCTAssertTrue(next.waitForExistence(timeout: 15))
         next.tap()
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let alert = springboard.alerts.firstMatch
+        let localNetwork = alert.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS[c] %@", "local network")).firstMatch
+        if localNetwork.waitForExistence(timeout: 8) {
+            let allow = alert.buttons["Allow"]
+            XCTAssertTrue(allow.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            allow.tap()
+            XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+        }
         let manual = app.buttons["Connect Manually"]
         XCTAssertTrue(manual.waitForExistence(timeout: 10))
         manual.tap()
@@ -84,7 +94,6 @@ final class RoleLimitedGatewayBaselineUITests: XCTestCase {
         XCTAssertTrue(scan.isHittable)
         self.capture(app, named: "216857-pair-gateway")
         scan.tap()
-        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let camera = springboard.alerts.containing(NSPredicate(format: "label CONTAINS[c] %@", "camera"))
             .firstMatch
         XCTAssertTrue(camera.waitForExistence(timeout: 8), "Scan QR did not request camera access")
