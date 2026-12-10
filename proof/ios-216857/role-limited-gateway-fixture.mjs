@@ -1,6 +1,7 @@
 // Fork-only proof fixture. Run from the pinned product checkout on a disposable xcode-27 runner.
 import { spawn, execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -117,21 +118,93 @@ try {
     OPENCLAW_SKIP_BROWSER_CONTROL_SERVER: "1",
     OPENCLAW_SKIP_CANVAS_HOST: "1",
   };
-  child = spawn(process.execPath, ["openclaw.mjs", "gateway", "--bind", "loopback"], {
-    env, stdio: "ignore",
+  // Match the smoke run: keep the child output in private scratch, never print it.
+  const log = path.join(scratch, "gateway.private.log");
+  const classify = () => {
+    let fd;
+    try {
+      fd = openSync(log, "r");
+      const size = fstatSync(fd).size;
+      const tail = Buffer.alloc(Math.min(size, 64 * 1024));
+      const length = readSync(fd, tail, 0, tail.length, size - tail.length);
+      const raw = tail.toString("utf8", 0, length);
+      return [
+        [/EADDRINUSE/i, "bind-address-in-use"],
+        [/EACCES|EPERM|permission denied/i, "permission-denied"],
+        [/invalid config|config validation failed|unrecognized key/i, "configuration-rejected"],
+        [/ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|cannot find module|cannot find package/i, "runtime-module-missing"],
+        [/requires Node|unsupported Node/i, "node-version-rejected"],
+        [/sqlite.*(error|failed)|SQLITE_[A-Z]+/i, "sqlite-error"],
+        [/trusted.proxy.*(requires|must|invalid)/i, "trusted-proxy-config-reference"],
+        [/heap out of memory|allocation failed/i, "memory-exhaustion"],
+      ].filter(([pattern]) => pattern.test(raw)).map(([, label]) => label);
+    } catch {
+      return [];
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  };
+  const allowedErrors = new Set([
+    "EADDRINUSE", "EACCES", "EPERM", "ENOENT", "EAGAIN", "ECONNREFUSED",
+    "ECONNRESET", "ETIMEDOUT", "TimeoutError", "AbortError",
+  ]);
+  const allowedSignals = new Set(["SIGTERM", "SIGKILL", "SIGABRT", "SIGSEGV", "SIGINT"]);
+  const started = performance.now();
+  const diagnostic = (event, fields = {}) => console.log(JSON.stringify({
+    event: "ios-216857-gateway-" + event,
+    elapsedMs: Math.round(performance.now() - started),
+    ...fields,
+  }));
+  const logFD = openSync(log, "wx", 0o600);
+  try {
+    child = spawn(process.execPath, ["openclaw.mjs", "gateway", "--bind", "loopback"], {
+      env, stdio: ["ignore", logFD, logFD],
+    });
+  } finally {
+    closeSync(logFD);
+  }
+  let startupFailure;
+  child.once("spawn", () => diagnostic("spawn"));
+  child.once("error", (error) => {
+    startupFailure = "spawn-error";
+    diagnostic("spawn-error", { code: allowedErrors.has(error.code) ? error.code : "other" });
+    process.exitCode = 1;
+    void cleanup();
   });
-  child.once("error", () => { process.exitCode = 1; void cleanup(); });
-  child.once("exit", () => { if (!cleaned) { process.exitCode = 1; void cleanup(); } });
+  child.once("exit", (code, signal) => {
+    diagnostic("exit", {
+      code: Number.isInteger(code) ? code : null,
+      signal: signal === null || allowedSignals.has(signal) ? signal : "other",
+      duringCleanup: cleaned,
+      classifications: cleaned ? [] : classify(),
+    });
+    if (!cleaned) { startupFailure = "child-exit"; process.exitCode = 1; void cleanup(); }
+  });
   process.once("SIGTERM", () => { void cleanup(); });
   process.once("SIGINT", () => { void cleanup(); });
   let ready = false;
+  let lastProbe = "not-probed";
+  const probes = {};
   for (let attempt = 0; attempt < 60 && !cleaned; attempt++) {
     const response = await fetch("http://" + host + ":" + gatewayPort + "/readyz", {
       signal: AbortSignal.timeout(750),
-    }).catch(() => null);
+    }).catch((error) => {
+      const code = error.cause?.code ?? error.name;
+      lastProbe = allowedErrors.has(code) ? code : "transport-other";
+      return null;
+    });
+    if (response) lastProbe = "http-" + response.status;
+    probes[lastProbe] = (probes[lastProbe] ?? 0) + 1;
     if (response?.ok) { ready = true; break; }
     await delay(1000);
   }
+  diagnostic("readiness", {
+    ready: ready && !cleaned,
+    reason: startupFailure ?? (ready && !cleaned ? "ready" : cleaned ? "stopped" : "budget-exhausted"),
+    lastProbe,
+    probes,
+    classifications: cleaned ? [] : classify(),
+  });
   if (!ready || cleaned) throw new Error("Isolated Gateway did not become ready");
 
   // Follow the same dedicated loopback proxy attribution pattern as browserProxyAuth.
