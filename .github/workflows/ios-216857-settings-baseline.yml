@@ -91,8 +91,46 @@ jobs:
           phase=gateway-build
           pnpm build:runtime
           phase=simulator-create-and-boot
-          runtime="$(jq -er '[.runtimes[] | select(.isAvailable and (.identifier | startswith("com.apple.CoreSimulator.SimRuntime.iOS-")))] | sort_by(.version | split(".") | map(tonumber)) | last | .identifier' "$private/runtimes.json")"
-          device="$(jq -er '.devicetypes[] | select(.name == "iPhone 17") | .identifier' "$private/device-types.json")"
+          pair="$(node --input-type=module - "$private/runtimes.json" "$private/device-types.json" "$private/devices.json" <<'JS'
+          import { readFileSync } from "node:fs";
+          const [{ runtimes }, { devicetypes }, { devices }] = process.argv.slice(2)
+            .map((file) => JSON.parse(readFileSync(file, "utf8")));
+          const iphone = /^com\.apple\.CoreSimulator\.SimDeviceType\.iPhone-[A-Za-z0-9-]+$/u;
+          const knownIPhones = new Set(devicetypes.map((type) => type.identifier).filter((id) => iphone.test(id)));
+          const preferred = "com.apple.CoreSimulator.SimDeviceType.iPhone-17";
+          const inventory = runtimes.filter((r) =>
+            /^com\.apple\.CoreSimulator\.SimRuntime\.iOS-\d+(?:-\d+)*$/u.test(r.identifier) &&
+            /^\d+(?:\.\d+)*$/u.test(r.version)
+          ).map((r) => {
+            const listed = Array.isArray(r.supportedDeviceTypes);
+            // Older inventories can lack the runtime support list. Use only pairs already present as available.
+            const supported = listed ? r.supportedDeviceTypes.map((type) => type?.identifier)
+              : (devices[r.identifier] ?? []).filter((device) => device.isAvailable === true)
+                .map((device) => device.deviceTypeIdentifier);
+            return {
+              runtime: r.identifier,
+              version: r.version,
+              available: r.isAvailable === true,
+              architectureMatches: !Array.isArray(r.supportedArchitectures) || r.supportedArchitectures.includes(process.arch),
+              source: listed ? "runtime.supportedDeviceTypes" : "available-device-inventory",
+              iphones: [...new Set(supported.filter((id) => knownIPhones.has(id)))].sort(),
+            };
+          });
+          const pairs = inventory.filter((r) => r.available && r.architectureMatches)
+            .flatMap((r) => r.iphones.map((device) => ({ ...r, device })));
+          pairs.sort((a, b) => Number(b.device === preferred) - Number(a.device === preferred)
+            || b.version.localeCompare(a.version, "en", { numeric: true })
+            || a.runtime.localeCompare(b.runtime, "en") || a.device.localeCompare(b.device, "en"));
+          const best = pairs[0];
+          if (!best) {
+            console.error("No compatible available iOS/iPhone simulator pair: " + JSON.stringify(inventory));
+            process.exit(1);
+          }
+          console.log(best.runtime, best.device);
+          JS
+          )"
+          read -r runtime device <<< "$pair"
+          printf 'Selected simulator pair: %s / %s\n' "$runtime" "$device"
           sim="$(xcrun simctl create "openclaw-216857-$GITHUB_RUN_ID" "$device" "$runtime")"
           xcrun simctl boot "$sim"
           xcrun simctl bootstatus "$sim" -b
