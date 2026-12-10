@@ -157,12 +157,59 @@ jobs:
           rm -- "$input/setup-code"
           phase=live-operator-hello-and-Settings-XCTest
           result="$private/RoleLimitedGatewayBaseline.xcresult"
+          test_started=$SECONDS
+          test_status=0
           TEST_RUNNER_OPENCLAW_IOS_216857_SETUP_CODE="$setup" \
           TEST_RUNNER_OPENCLAW_IOS_216857_RECEIPT_URL="$receipt" \
             xcodebuild "${build[@]}" -collect-test-diagnostics never -resultBundlePath "$result" \
               -only-testing:OpenClawUITests/RoleLimitedGatewayBaselineUITests/testRoleLimitedOperatorStillOffersPairingAndCamera \
-              test-without-building >"$private/test.log" 2>&1
+              test-without-building >"$private/test.log" 2>&1 || test_status=$?
           unset setup receipt
+          if ((test_status != 0)); then
+            duration=$((SECONDS - test_started))
+            failure="$private/xctest-failure.safe.json"
+            if ! xcrun xcresulttool get test-results summary --path "$result" --compact 2>/dev/null \
+              | jq -es --argjson duration "$duration" '
+                def count: if type == "number" and . >= 0 and . <= 100000 and . == floor
+                  then . else error("summary-unavailable") end;
+                def category:
+                  "RoleLimitedGatewayBaselineUITests/testRoleLimitedOperatorStillOffersPairingAndCamera" as $test
+                  | if type == "object" and (
+                      .testIdentifierString == $test or
+                      .testIdentifierString == ($test + "()") or
+                      .testIdentifierString == ("OpenClawUITests/" + $test) or
+                      .testIdentifierString == ("OpenClawUITests/" + $test + "()")
+                    ) then
+                      (.failureText | if type == "string" then . else "" end) as $text
+                      | ["step:onboarding", "step:local-network", "step:manual-entry", "step:connected",
+                         "step:settings", "step:hello-receipt", "step:camera-prompt"]
+                      | map(. as $marker | select($text
+                          | test("(^|[^A-Za-z0-9_:-])" + $marker + "($|[^A-Za-z0-9_:-])")))
+                      | if length == 1 then .[0] else "unknown" end
+                    else "unknown" end;
+                if length == 1 and (.[0] | type) == "object" then .[0] else error("summary-unavailable") end
+                | {
+                    passedTests: (.passedTests | count),
+                    failedTests: (.failedTests | count),
+                    result: (if .result == "Failed" then "Failed"
+                      elif .result == "Passed" then "Passed"
+                      elif .result == "Skipped" then "Skipped"
+                      elif .result == "Canceled" or .result == "Cancelled" then "Canceled"
+                      else "Unknown" end),
+                    durationSeconds: $duration,
+                    failureCategories: ((.testFailures // [])
+                      | if type == "array" then map(category) | unique else error("summary-unavailable") end
+                      | if length == 0 then ["unknown"] else . end)
+                  }
+              ' 2>/dev/null > "$failure"; then
+              printf '{"passedTests":null,"failedTests":null,"result":"Unavailable","durationSeconds":%d,"failureCategories":["summary-unavailable"]}\n' \
+                "$duration" > "$failure" || exit "$test_status"
+            fi
+            if mv -- "$failure" "$RUNNER_TEMP/ios-216857-xctest-failure.json"; then
+              printf 'xctest_failure_summary=true\n' >> "$GITHUB_OUTPUT" || true
+            fi
+            exit "$test_status"
+          fi
           phase=allowlisted-proof-export
           mkdir -m 700 "$safe"
           xcrun xcresulttool get test-results summary --path "$result" --compact \
@@ -191,5 +238,13 @@ jobs:
         with:
           name: ios-216857-settings-baseline-${{ github.run_id }}
           path: ${{ runner.temp }}/ios-216857-settings-safe/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload only the allowlisted XCTest failure summary
+        if: ${{ !cancelled() && steps.live-proof.outputs.xctest_failure_summary == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-216857-xctest-failure-${{ github.run_id }}
+          path: ${{ runner.temp }}/ios-216857-xctest-failure.json
           if-no-files-found: error
           retention-days: 7
