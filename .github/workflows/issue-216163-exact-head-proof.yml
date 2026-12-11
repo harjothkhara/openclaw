@@ -1,0 +1,129 @@
+name: Dashboard sign-in exact-head macOS proof
+run-name: Dashboard 216163 exact head d72e8c19 / ${{ github.sha }}
+
+on:
+  push:
+    branches: [codex/issue-216163-exact-head-proof]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dashboard-signin-216163-exact-head
+  cancel-in-progress: false
+
+
+jobs:
+  runner-canary:
+    if: github.repository == 'harjothkhara/openclaw'
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - name: Check out the exact proof revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/proof/dashboard-signin-216163
+
+      - name: Record runner and proof identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir proof-logs
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse HEAD | tee proof-logs/proof-sha.txt
+          sw_vers | tee proof-logs/macos.txt
+          xcrun swift --version | tee proof-logs/swift.txt
+
+      - name: Compile and run native WebKit capture canary
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun swiftc -parse-as-library .github/proof/dashboard-signin-216163/RenderCanary.swift -o "$RUNNER_TEMP/render-canary" 2>&1 | tee proof-logs/build.log
+          "$RUNNER_TEMP/render-canary" "$PWD/proof-logs/runner-canary.png" 2>&1 | tee proof-logs/render.log
+          test -s proof-logs/runner-canary.png
+
+      - name: Return native rendering logs and PNG
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dashboard-signin-216163-${{ github.run_id }}-${{ github.run_attempt }}
+          path: proof-logs/
+          if-no-files-found: error
+          retention-days: 7
+
+  native-regression:
+    needs: runner-canary
+    if: github.repository == 'harjothkhara/openclaw'
+    runs-on: macos-26-intel
+    timeout-minutes: 75
+    steps:
+      - name: Check out the exact PR head revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: harjothkhara/openclaw
+          ref: d72e8c19ee863ff4c3366aab0e591102a60b6884
+          persist-credentials: false
+
+      - name: Verify the exact PR head
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir proof-logs
+          test "$(git rev-parse HEAD)" = d72e8c19ee863ff4c3366aab0e591102a60b6884
+          git rev-parse HEAD | tee proof-logs/pr-head-sha.txt
+          printf '%s\n' "$GITHUB_SHA" | tee proof-logs/proof-workflow-sha.txt
+          git log -1 --format='%H %an %s' | tee proof-logs/pr-head-commit.txt
+
+      - name: Select repository-supported Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/lib/swift-toolchain.sh
+          select_xcode_toolchain 2>&1 | tee proof-logs/toolchain.log
+
+      - name: Set up the repository Node and pnpm tools
+        uses: ./.github/actions/setup-node-env
+        with:
+          node-version: "24.22.1"
+          cache-mode: off
+          install-bun: "false"
+          install-deps: "false"
+
+      - name: Install native asset dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --prefer-offline --optional \
+            --filter '@openclaw/mermaid-renderer...' --filter '@openclaw/gateway-protocol...' --filter 'openclaw...' \
+            --config.ignore-scripts=false --config.engine-strict=false \
+            --config.enable-pre-post-scripts=true --config.side-effects-cache=true \
+            2>&1 | tee proof-logs/install.log
+          node scripts/prepare-apple-mermaid.mjs 2>&1 | tee proof-logs/apple-assets.log
+
+      - name: Build the native regression bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift build --package-path apps/macos --build-system native --disable-index-store -Xswiftc -gline-tables-only --build-tests \
+            2>&1 | tee proof-logs/swift-build.log
+
+      - name: Run dashboard reachability and existing recovery regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/test-macos-native.mts default \
+            --package-path apps/macos --build-system native --disable-index-store -Xswiftc -gline-tables-only \
+            --skip-build --disable-xctest --filter DashboardSameEndpointHTTPRecoveryTests \
+            2>&1 | tee proof-logs/native-regression.log
+
+      - name: Return native logs and rendered Dashboard captures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dashboard-signin-216163-exact-head-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            proof-logs/
+            ${{ runner.temp }}/openclaw-menu-default-*/
+          if-no-files-found: error
+          retention-days: 7
